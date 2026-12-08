@@ -12,6 +12,13 @@ on:
     - cron: '*/5 * * * *'   # every 5 minutes
   workflow_dispatch:         # allow manual runs from the Actions tab
 
+# GitHub auto-disables scheduled workflows after 60 days without repo activity
+# (this happened on 2026-11-01 and silently stopped all reminders). The
+# keepalive step below re-enables this workflow on every run via the API,
+# which resets that 60-day counter without needing dummy commits.
+permissions:
+  actions: write
+
 jobs:
   sweep:
     runs-on: ubuntu-latest
@@ -23,3 +30,9 @@ jobs:
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}")
           echo "HTTP $code"; cat /tmp/out.json
           test "$code" = "200"
+
+      - name: Keep schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/cleanup-holds-cron.yml/enable"

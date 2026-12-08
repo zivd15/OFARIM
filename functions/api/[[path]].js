@@ -565,14 +565,20 @@ app.get('/user-auth/me', authMiddleware, async c => {
 
 // ── Email helper ─────────────────────────────────────────────────────────────
 
+// Returns true when the email was handed to Brevo (or embargoed in staging),
+// false when it was not sent. Callers that record delivery (reminder_sent) must
+// check this so a failed send is retried instead of being marked done.
 async function sendBrevoEmail(env, { to, name, subject, htmlContent }) {
   // Staging outbound-email embargo: never send real mail from the QA sandbox.
   if (env?.ENVIRONMENT === 'staging') {
     console.log(`[staging-email] would send "${subject}" to ${to}`)
-    return
+    return true
   }
   const brevoKey = env.BREVO_API_KEY
-  if (!brevoKey) return
+  if (!brevoKey) {
+    console.error('[Brevo] BREVO_API_KEY not set, email not sent', subject)
+    return false
+  }
   const payload = {
     sender: { name: 'OFARIM', email: 'ofarim.grow@gmail.com' },
     to: [{ email: to }],
@@ -585,6 +591,7 @@ async function sendBrevoEmail(env, { to, name, subject, htmlContent }) {
     body: JSON.stringify(payload),
   })
   if (!res.ok) console.error('[Brevo] email failed', subject, res.status, await res.text().catch(() => ''))
+  return res.ok
 }
 
 // Escape user/admin-supplied text before placing it in email HTML, so a value
@@ -683,16 +690,21 @@ function buildReminderEmail(ev, participantName) {
 // Shared by the cron sweep and by the immediate "confirmed inside the 24h window"
 // paths in /register and /confirm-payment, so both stay in sync with the same
 // eligibility rule (a reminder_message must be set) and never double-send thanks
-// to reminder_sent.
+// to reminder_sent. reminder_sent is only set when the send actually succeeded,
+// so a Brevo failure (quota, outage, bad key) is retried by the next hourly
+// sweep instead of the participant silently never getting a reminder.
+// Returns true when the reminder was sent.
 async function sendReminderNow(env, ev, participant) {
-  if (!ev.reminder_message || !participant.email) return
-  await sendBrevoEmail(env, {
+  if (!ev.reminder_message || !participant.email) return false
+  const sent = await sendBrevoEmail(env, {
     to: participant.email,
     name: participant.name,
     subject: `תזכורת — ${ev.title} ${reminderTimingLabel(ev.date)}`,
     htmlContent: buildReminderEmail(ev, participant.name),
-  }).catch(() => {})
+  }).catch(e => { console.error('[reminder] send threw', e); return false })
+  if (!sent) return false
   await env.DB.prepare('UPDATE participants SET reminder_sent = 1 WHERE id = ?').bind(participant.id).run()
+  return true
 }
 
 // Admin notification sent to ofarim.grow@gmail.com on every new registration —
@@ -1652,18 +1664,19 @@ app.post('/internal/send-reminders', async c => {
   if (!events.length) return c.json({ reminded: 0 })
 
   let reminded = 0
+  let failed = 0
   for (const ev of events) {
     const { results: participants } = await c.env.DB.prepare(
       "SELECT id, name, email FROM participants WHERE event_id = ? AND status = 'confirmed' AND reminder_sent = 0 AND email != ''"
     ).bind(ev.id).all()
 
     for (const p of participants) {
-      await sendReminderNow(c.env, ev, p)
-      reminded++
+      if (await sendReminderNow(c.env, ev, p)) reminded++
+      else failed++
     }
   }
 
-  return c.json({ reminded })
+  return c.json({ reminded, failed })
 })
 
 // ── Analytics (/api/analytics/*) ────────────────────────────────────────────
